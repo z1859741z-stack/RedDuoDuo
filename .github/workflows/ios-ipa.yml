@@ -33,7 +33,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Fetch VLCKit (sha256-verified by upstream script)
-        run: ./scripts/fetch-vlckit.sh
+        run: sh ./scripts/fetch-vlckit.sh
 
       - name: Build unsigned IPA
         run: |
