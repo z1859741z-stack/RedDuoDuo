@@ -940,53 +940,129 @@ actor ManjuAPI {
         return SeriesParser.parseSuggestions(json)
     }
 
-    // MARK: 播放取流（本地 HGCurrentPlayer 签名 + 会话注入 + 失效回落）
+    // MARK: 播放取流（Medusa V5 新口径多通道 + 旧漫剧通道兜底）
+    //
+    // 背景：旧口径（aid=8704 / 7.2.7.32 / multi_video_model/v1 明文 JSON /
+    // HGCurrentPlayer 旧方言 field21=377）自 2026-11-23 起被上游以
+    // HTTP 200 空包拒绝（iDuanJu commit 6f19275 明写）。iDuanJu 随后切到
+    // Medusa V5 三头签名（x-khronos/x-helios/x-medusa、零 flags、branch-12 f13），
+    // 2026-12-04 升协议 v4（commit fd3052f）：7.4.7.32 profile、field21=369、
+    // 单集 video_model/v1 优先 + preload/v1 + video_tab/v1 回退，播放身份为
+    // tt-data=a 注册的匿名播放器设备（aid=8662 短剧 profile）。
+    // 漫剧桌面版（lhljpt-web/hongguo-manju-desktop，2026-12-11 仍在更新）取漫剧
+    // vid 同样走 aid=8662 通道：注册播放器身份后 V5 签名打
+    // multi_video_model/player/v1（7.4.3.32 / field21=377）与 video_tab GET。
+    // 因此目录/搜索/登录仍用漫剧 aid=8704 不变，仅播放取流换新口径；
+    // 旧漫剧通道保留为最后兜底，field21 改 312（iDuanJu 11-24 的实测值）。
 
-    /// 返回按「1.2 (2) 真机验证口径」排序的全部可播候选：
-    /// 1. 只请求 `device_level=3`；
-    /// 2. `bytevc2` 一律跳过（VLCKit 3.6 无法解码字节私有 bvc2）；
-    /// 3. 有 H.264 时，H.264 候选取最高档排第一；
-    /// 4. 无 H.264 时，取最低档 HEVC/bytevc1 排第一；
-    /// 5. 其余可播候选排在其后，供播放页逐档降级重试。
+    private struct PlayerIdentity: Codable {
+        let deviceID: String
+        let iid: String
+        let cdid: String
+        let openudid: String
+        let registeredAt: Double
+    }
+
+    private var playerIdentity: PlayerIdentity?
+    private let playerIdentityKey = "redduoduo.player.v5.v1"
+
+    /// 返回按既有口径排序的全部可播候选（bytevc2 跳过、H.264 优先最高档）。
+    /// 通道顺序：V5 单集 → V5 preload → V5 video_tab → 桌面版 player 通道
+    /// → 桌面版 video_tab → 旧漫剧通道（field21=312）。任一通道拿到 H.264
+    /// 立即返回；只有非 H.264 时保留最优并继续试后续通道。
+    /// V5 通道全空包时换一个新的播放器身份再试一轮（上游会软拒绝旧设备）。
     func playbackCandidates(vid: String, seriesID: String) async throws -> [StreamInfo] {
-        let primaryBody = try buildPlaybackBody(vid: vid, deviceLevel: 3)
-
-        struct UnsupportedStreamError: Error { let message: String }
-
         var lastError: Error = ManjuError.emptyResponse("播放")
-        for attempt in 0..<3 {
-            do {
-                let id = try await ensureIdentity(forceNew: attempt > 0 && !hasActiveSession)
-                let resp = try await requestPlaybackModel(vid: vid, identity: id, body: primaryBody, attempt: attempt, tag: "dl3")
-                let status = resp.status
-                let data = resp.data
+        var bestRanked: [StreamCandidate]?
+        var sawVC2Only = false
 
-                if status == 200, !data.isEmpty,
-                   let json = try? JSONSerialization.jsonObject(with: data) {
+        func consider(_ summary: ParsedStreamSummary, channel: String) -> [StreamInfo]? {
+            let ranked = Self.rankCandidates(summary.candidates)
+            guard let chosen = ranked.first else {
+                if summary.skippedVC2 > 0 { sawVC2Only = true }
+                return nil
+            }
+            let h264Count = ranked.filter { $0.isH264 }.count
+            AppLog.write("PLAY channel=\(channel) streams=\(summary.totalStreams) candidates=\(ranked.count) skip_vc2=\(summary.skippedVC2) skip_key=\(summary.skippedKey) h264=\(h264Count) max_server=\(summary.maxServerHeight)p")
+            AppLog.write("PLAY chosen channel=\(channel) vid=\(vid) host=\(chosen.info.domain) codec=\(chosen.info.codec) def=\(chosen.info.definition) size=\(chosen.info.fileSize) encrypted=\(chosen.info.isEncrypted)")
+            if h264Count > 0 { return ranked.map(\.info) }
+            if bestRanked == nil || (ranked.first?.height ?? 0) > (bestRanked?.first?.height ?? 0) {
+                bestRanked = ranked
+            }
+            return nil
+        }
+
+        // V5 通道：两轮身份（持久身份 → 空包后换新注册身份）
+        for round in 0..<2 {
+            do {
+                let pid = try await ensurePlayerIdentity(forceNew: round > 0)
+                let manjuID = try await ensureIdentity()
+                for channel in Self.v5Channels(vid: vid) {
+                    do {
+                        let resp = try await requestV5Channel(channel, vid: vid, player: pid)
+                        if resp.status == 200, !resp.data.isEmpty,
+                           let json = try? JSONSerialization.jsonObject(with: resp.data) {
+                            if let summary = parseStreamCandidates(json: json, vid: vid, seriesID: seriesID, identity: manjuID) {
+                                if let done = consider(summary, channel: channel.tag) {
+                                    consecutiveRegistrations = 0
+                                    return done
+                                }
+                                continue
+                            }
+                            if let fallback = SeriesParser.firstMainURL(in: json) {
+                                AppLog.write("PLAY fallback main_url channel=\(channel.tag) vid=\(vid)")
+                                consecutiveRegistrations = 0
+                                return [StreamInfo(url: fallback, domain: URL(string: fallback)?.host ?? "unknown",
+                                                   vid: vid, seriesID: seriesID, identity: manjuID.deviceID,
+                                                   keyHex: nil, backupURL: nil, codec: "unknown", definition: "?",
+                                                   fileSize: 0, isEncrypted: false)]
+                            }
+                            lastError = ManjuError.noMainURL("播放接口 \(channel.tag) \(resp.status) / \(resp.data.count)B")
+                        } else {
+                            lastError = resp.data.isEmpty
+                                ? ManjuError.emptyResponse("播放接口 \(channel.tag) \(resp.status) / 0B")
+                                : ManjuError.noMainURL("播放接口 \(channel.tag) \(resp.status) / \(resp.data.count)B")
+                        }
+                    } catch {
+                        lastError = error
+                        AppLog.write("PLAY channel=\(channel.tag) round=\(round + 1) error=\(error.localizedDescription)")
+                    }
+                }
+            } catch {
+                lastError = error
+                AppLog.write("PLAY player identity round=\(round + 1) error=\(error.localizedDescription)")
+            }
+            if bestRanked != nil { break }
+        }
+        if let bestRanked, !bestRanked.isEmpty {
+            consecutiveRegistrations = 0
+            return bestRanked.map(\.info)
+        }
+
+        // 旧漫剧通道兜底（aid=8704 / 7.2.7.32，field21 改 312，带登录会话）
+        do {
+            let body = try buildPlaybackBody(vid: vid, deviceLevel: 3)
+            for attempt in 0..<2 {
+                let id = try await ensureIdentity(forceNew: attempt > 0 && !hasActiveSession)
+                let resp = try await requestPlaybackModel(vid: vid, identity: id, body: body, attempt: attempt, tag: "legacy312")
+                if resp.status == 200, !resp.data.isEmpty,
+                   let json = try? JSONSerialization.jsonObject(with: resp.data) {
                     if resp.hasAuth, let dict = json as? [String: Any], isSessionInvalidJSON(dict) {
                         invalidateSessionAndNotify(reason: "播放取流返回未登录")
                         continue
                     }
-
                     if let summary = parseStreamCandidates(json: json, vid: vid, seriesID: seriesID, identity: id) {
-                        // 1.2 (2) 口径：只使用 device_level=3 的一次响应，不再补请求 device_level=1。
-                        let ranked = Self.rankCandidates(summary.candidates)
-
-                        if let chosen = ranked.first {
-                            let h264Count = ranked.filter { $0.isH264 }.count
-                            AppLog.write("PLAY streams=\(summary.totalStreams) candidates=\(ranked.count) skip_vc2=\(summary.skippedVC2) skip_key=\(summary.skippedKey) h264=\(h264Count) max_server=\(summary.maxServerHeight)p")
-                            AppLog.write("PLAY ranked vid=\(vid) order=\(ranked.map { "\($0.info.definition):\($0.info.codec)" }.joined(separator: ","))")
-                            AppLog.write("PLAY chosen vid=\(vid) host=\(chosen.info.domain) codec=\(chosen.info.codec) def=\(chosen.info.definition) size=\(chosen.info.fileSize) encrypted=\(chosen.info.isEncrypted) key=\(chosen.info.keyHex == nil ? "clear" : "present") attempt=\(attempt + 1)")
+                        if let done = consider(summary, channel: "legacy312") {
                             consecutiveRegistrations = 0
-                            return ranked.map(\.info)
+                            return done
                         }
-
-                        if summary.skippedVC2 > 0 {
-                            AppLog.write("PLAY unsupported vid=\(vid) reason=bytevc2_only skip_vc2=\(summary.skippedVC2) skip_key=\(summary.skippedKey)")
-                            throw UnsupportedStreamError(message: "该集仅提供 bytevc2 (bvc2) 编码流，当前播放器暂不支持解码")
+                        if let bestRanked, !bestRanked.isEmpty {
+                            consecutiveRegistrations = 0
+                            return bestRanked.map(\.info)
                         }
-                    } else if let fallback = SeriesParser.firstMainURL(in: json) {
-                        AppLog.write("PLAY fallback main_url (stream metadata unavailable) vid=\(vid)")
+                        continue
+                    }
+                    if let fallback = SeriesParser.firstMainURL(in: json) {
                         consecutiveRegistrations = 0
                         return [StreamInfo(url: fallback, domain: URL(string: fallback)?.host ?? "unknown",
                                            vid: vid, seriesID: seriesID, identity: id.deviceID,
@@ -994,16 +1070,18 @@ actor ManjuAPI {
                                            fileSize: 0, isEncrypted: false)]
                     }
                 }
-                lastError = data.isEmpty
-                    ? ManjuError.emptyResponse("播放接口 \(status) / 0B")
-                    : ManjuError.noMainURL("播放接口 \(status) / \(data.count)B")
+                lastError = resp.data.isEmpty
+                    ? ManjuError.emptyResponse("播放接口 legacy312 \(resp.status) / 0B")
+                    : ManjuError.noMainURL("播放接口 legacy312 \(resp.status) / \(resp.data.count)B")
                 AppLog.write("PLAY retry reason=\(lastError.localizedDescription) attempt=\(attempt + 1)")
-            } catch let err as UnsupportedStreamError {
-                throw ManjuError.noMainURL(err.message)
-            } catch {
-                lastError = error
-                AppLog.write("PLAY attempt=\(attempt + 1) error=\(error.localizedDescription)")
             }
+        } catch {
+            lastError = error
+            AppLog.write("PLAY legacy error=\(error.localizedDescription)")
+        }
+
+        if sawVC2Only {
+            throw ManjuError.noMainURL("该集仅提供 bytevc2 (bvc2) 编码流，当前播放器暂不支持解码")
         }
         throw lastError
     }
@@ -1014,6 +1092,266 @@ actor ManjuAPI {
             throw ManjuError.noMainURL("播放取流没有可用候选")
         }
         return first
+    }
+
+    // MARK: V5 通道定义
+
+    private struct V5Channel {
+        let tag: String
+        let hosts: [String]
+        let path: String
+        let method: String
+        let profile: [(String, String)]
+        let extraPairs: [(String, String)]
+        let body: Data?
+        let field21: Int
+        let userAgent: String
+    }
+
+    private static let v5UA747 = "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
+    private static let v5UA743 = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
+    private static let v5UATab743 = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+
+    /// iDuanJu 协议 v4 的 7.4.7.32 appQuery（configs/hongguo-protocol.json）。
+    private static let profile747: [(String, String)] = [
+        ("aid", "8662"), ("app_name", "novelread"), ("version_code", "74732"),
+        ("version_name", "7.4.7.32"), ("update_version_code", "74732"),
+        ("manifest_version_code", "74732"), ("os", "android"), ("ssmix", "a"),
+        ("channel", "update_64"), ("device_platform", "android"),
+        ("device_type", "25053RT47C"), ("device_brand", "Redmi"),
+        ("os_version", "16"), ("os_api", "36"), ("ac", "wifi"),
+        ("language", "zh"), ("host_abi", "arm64-v8a"),
+    ]
+
+    /// 漫剧桌面版 registered-playback 的 7.4.3.32 profile。
+    private static let profile743: [(String, String)] = [
+        ("aid", "8662"), ("app_name", "novelread"), ("version_code", "74332"),
+        ("version_name", "7.4.3.32"), ("channel", "vivo_8662_64"),
+        ("device_platform", "android"), ("device_type", "PGT-AN10"),
+        ("os_version", "12"), ("update_version_code", "74332"),
+    ]
+
+    private static func v5Body(vid: String, deviceLevel: Int, drScene: String?, single: Bool) -> Data? {
+        var obj: [String: Any] = [
+            "biz_param": [
+                "detail_page_version": 0, "device_level": deviceLevel,
+                "disable_digg_stat": false, "disable_video_relate_book": false,
+                "need_all_video_definition": true, "need_mp4_align": false,
+                "use_os_player": false, "use_server_dns": false,
+                "video_platform": 1024,
+            ] as [String: Any],
+        ]
+        if single {
+            obj["video_id"] = vid
+        } else {
+            obj["mixed_video_id_map"] = ["1004": [vid]] as [String: Any]
+            if let drScene { obj["dr_scene"] = drScene }
+        }
+        guard let raw = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return nil }
+        return gzipCompress(raw)
+    }
+
+    private static func v5Channels(vid: String) -> [V5Channel] {
+        let tabExtra: [(String, String)] = [
+            ("video_id", vid), ("video_id_type", "0"), ("device_level", "1"),
+            ("need_all_video_definition", "1"), ("need_mp4_align", "0"),
+            ("use_os_player", "0"), ("video_platform", "1024"),
+            ("source", "0"), ("from_video_id", ""),
+        ]
+        return [
+            V5Channel(tag: "single747",
+                      hosts: ["reading.snssdk.com", "api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com"],
+                      path: "/novel/player/video_model/v1/", method: "POST",
+                      profile: profile747, extraPairs: [],
+                      body: v5Body(vid: vid, deviceLevel: 4, drScene: nil, single: true),
+                      field21: 369, userAgent: v5UA747),
+            V5Channel(tag: "preload747",
+                      hosts: ["reading.snssdk.com", "api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com"],
+                      path: "/novel/player/multi_video_model/preload/v1", method: "POST",
+                      profile: profile747, extraPairs: [],
+                      body: v5Body(vid: vid, deviceLevel: 4, drScene: "preload", single: false),
+                      field21: 369, userAgent: v5UA747),
+            V5Channel(tag: "tab747",
+                      hosts: ["api5-normal-sinfonlineb.fqnovel.com", "api5-normal-hl.fqnovel.com", "api5-normal-lf.fqnovel.com"],
+                      path: "/reading/bookapi/video_tab/multi_video_model/v1/", method: "GET",
+                      profile: profile747, extraPairs: tabExtra,
+                      body: nil, field21: 369, userAgent: v5UA747),
+            V5Channel(tag: "player743",
+                      hosts: ["api5-normal-sinfonlineb.fqnovel.com", "api5-normal-sinfonlinea.fqnovel.com"],
+                      path: "/novel/player/multi_video_model/player/v1", method: "POST",
+                      profile: profile743, extraPairs: [],
+                      body: v5Body(vid: vid, deviceLevel: 3, drScene: "player", single: false),
+                      field21: 377, userAgent: v5UA743),
+            V5Channel(tag: "tab743",
+                      hosts: ["api5-normal-sinfonlineb.fqnovel.com"],
+                      path: "/reading/bookapi/video_tab/multi_video_model/v1/", method: "GET",
+                      profile: profile743, extraPairs: tabExtra,
+                      body: nil, field21: 377, userAgent: v5UATab743),
+        ]
+    }
+
+    private func requestV5Channel(_ channel: V5Channel, vid: String, player: PlayerIdentity) async throws -> (status: Int, data: Data) {
+        let pairs = channel.profile + channel.extraPairs + [
+            ("iid", player.iid), ("cdid", player.cdid), ("device_id", player.deviceID),
+        ]
+        var lastStatus = 0
+        var lastData = Data()
+        for host in channel.hosts {
+            let nowMS = Int64(Date().timeIntervalSince1970 * 1000)
+            let bodyBytes = channel.body.map { Array($0) } ?? []
+            let signed = try HGCurrentPlayer.signPlaybackV5(
+                pairs: pairs, nowMillis: nowMS, body: bodyBytes,
+                includeBodyHeaders: channel.body != nil, field21: channel.field21)
+            guard let url = URL(string: "https://\(host)\(channel.path)?\(signed.query)") else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 15)
+            request.httpMethod = channel.method
+            request.httpBody = channel.body
+            request.setValue(channel.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            if channel.body != nil {
+                request.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
+                request.setValue(String(nowMS), forHTTPHeaderField: "x-ss-req-ticket")
+            } else {
+                request.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
+            }
+            for (k, v) in signed.headers { request.setValue(v, forHTTPHeaderField: k) }
+            do {
+                let (data, response) = try await session.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let logid = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Tt-Logid") ?? "-"
+                AppLog.write("PLAY[\(channel.tag)] vid=\(vid) host=\(host) status=\(status) bytes=\(data.count) logid=\(logid)")
+                lastStatus = status
+                lastData = data
+                if status == 200, !data.isEmpty { return (status, data) }
+            } catch {
+                AppLog.write("PLAY[\(channel.tag)] vid=\(vid) host=\(host) error=\(error.localizedDescription)")
+            }
+        }
+        return (lastStatus, lastData)
+    }
+
+    // MARK: 播放器身份（tt-data=a 注册，口径同 iDuanJu HGPlayerIdentity / 漫剧桌面版 registerPlayer）
+
+    private func ensurePlayerIdentity(forceNew: Bool) async throws -> PlayerIdentity {
+        if !forceNew {
+            if let playerIdentity { return playerIdentity }
+            if let data = UserDefaults.standard.data(forKey: playerIdentityKey),
+               let saved = try? JSONDecoder().decode(PlayerIdentity.self, from: data),
+               !saved.deviceID.isEmpty, !saved.iid.isEmpty {
+                playerIdentity = saved
+                return saved
+            }
+        }
+        let fresh = try await registerPlayerIdentity()
+        playerIdentity = fresh
+        if let data = try? JSONEncoder().encode(fresh) {
+            UserDefaults.standard.set(data, forKey: playerIdentityKey)
+        }
+        return fresh
+    }
+
+    private func registerPlayerIdentity() async throws -> PlayerIdentity {
+        let nowMS = Int64(Date().timeIntervalSince1970 * 1000)
+        let cdid = UUID().uuidString.lowercased()
+        let openudid = Self.randomHex(8)
+        let header: [String: Any] = [
+            "display_name": "红果免费短剧", "update_version_code": 74332, "manifest_version_code": 74332,
+            "app_version_minor": "7.4.3.32", "aid": 8662, "channel": "update_64", "package": "com.phoenix.read",
+            "app_version": "7.4.3.32", "version_code": 74332, "sdk_version": "3.7.0-rc.34-fanqie-xiaoshuo",
+            "sdk_target_version": 29, "git_hash": "3a88f4e", "os": "Android", "os_version": "16", "os_api": 36,
+            "device_model": "25053RT47C", "device_brand": "Redmi", "device_manufacturer": "Redmi",
+            "cpu_abi": "arm64-v8a", "release_build": "b5e187f", "density_dpi": 520, "display_density": "mdpi",
+            "resolution": "1280x2772", "language": "zh", "timezone": 8, "access": "wifi", "not_request_sender": 0,
+            "carrier": "CHINA MOBILE", "mcc_mnc": "46000", "rom": "eng.root.20231116.160340",
+            "rom_version": "W528JS release-keys", "cdid": cdid,
+            "sig_hash": "56a962410c494bbaf0b58dba20cae56f", "openudid": openudid,
+            "clientudid": UUID().uuidString.lowercased(), "ipv6_list": [String](), "region": "CN",
+            "tz_name": "Asia/Shanghai", "tz_offset": 28800, "sim_region": "cn",
+            "sim_serial_number": [String](), "oaid_may_support": false,
+            "req_id": UUID().uuidString.lowercased(), "device_platform": "android",
+            "custom": ["account_region_src": "fallback", "account_region": "cn", "host_bit": 64,
+                       "dragon_device_type": "phone"] as [String: Any],
+            "pre_installed_channel": "", "apk_first_install_time": nowMS, "is_system_app": 0,
+            "sdk_flavor": "china", "guest_mode": 0,
+        ]
+        let payloadObj: [String: Any] = ["magic_tag": "ss_app_log", "header": header, "_gen_time": nowMS]
+        let payload = try JSONSerialization.data(withJSONObject: payloadObj, options: [.sortedKeys])
+        let wire = try Self.ttDataEncrypt(payload)
+        let stub = HGPlayerSign.hexStr(HGPlayerSign.md5(Array(wire))).uppercased()
+        let registerURLs = [
+            "https://log5-applog-lf.fqnovel.com/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1",
+            "https://log5-applog-hl.fqnovel.com/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1",
+        ]
+        for rawURL in registerURLs {
+            guard let url = URL(string: rawURL) else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.httpMethod = "POST"
+            request.httpBody = wire
+            request.setValue("com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)", forHTTPHeaderField: "User-Agent")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("application/octet-stream;tt-data=a", forHTTPHeaderField: "Content-Type")
+            request.setValue("gzip", forHTTPHeaderField: "log-encode-type")
+            request.setValue("8662", forHTTPHeaderField: "x-ss-dp")
+            request.setValue(String(nowMS), forHTTPHeaderField: "x-ss-req-ticket")
+            request.setValue("4.0.3.cn", forHTTPHeaderField: "x-vc-bdturing-sdk-version")
+            request.setValue("101", forHTTPHeaderField: "lc")
+            request.setValue("2", forHTTPHeaderField: "sdk-version")
+            request.setValue("5051452", forHTTPHeaderField: "passport-sdk-version")
+            request.setValue("-8|50:51:59:30:40:47:49:39", forHTTPHeaderField: "x-neptune")
+            request.setValue(stub, forHTTPHeaderField: "x-ss-stub")
+            guard let (data, response) = try? await session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                AppLog.write("PLAYER register host=\(url.host ?? "?") failed")
+                continue
+            }
+            let did = JSONValue.string(json["device_id_str"]) ?? JSONValue.string(json["device_id"]) ?? ""
+            var iid = JSONValue.string(json["install_id_str"]) ?? JSONValue.string(json["install_id"]) ?? ""
+            if iid.isEmpty || iid == "0" { iid = JSONValue.string(json["iid"]) ?? "" }
+            AppLog.write("PLAYER register host=\(url.host ?? "?") bytes=\(data.count) did_len=\(did.count) iid_len=\(iid.count)")
+            if !did.isEmpty, did != "0", did.allSatisfy(\.isNumber),
+               !iid.isEmpty, iid != "0", iid.allSatisfy(\.isNumber) {
+                return PlayerIdentity(deviceID: did, iid: iid, cdid: cdid, openudid: openudid,
+                                      registeredAt: Date().timeIntervalSince1970)
+            }
+        }
+        throw ManjuError.registerFailed("播放器设备注册失败")
+    }
+
+    /// tt-data=a 线格式：magic + 随机盐 + AES-128-CBC(SHA512(gzip) + gzip)，
+    /// key/iv 由 SHA512(SHA512(盐) + 协议常量) 派生（iDuanJu HGPlayerIdentity.ttEncrypt）。
+    private static func ttDataEncrypt(_ jsonData: Data) throws -> Data {
+        guard let compressed = gzipCompress(jsonData) else {
+            throw ManjuError.registerFailed("tt-data gzip 失败")
+        }
+        let kdfSalt = HGPlayerSign.hexBytes("4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58")
+        var random = [UInt8](repeating: 0, count: 32)
+        _ = random.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
+        let rHash = Array(SHA512.hash(data: Data(random)))
+        let derived = Array(SHA512.hash(data: Data(rHash + kdfSalt)))
+        let key = Array(derived[0..<16])
+        let iv = Array(derived[16..<32])
+        let compHash = Array(SHA512.hash(data: compressed))
+        let plain = compHash + Array(compressed)
+        var out = [UInt8](repeating: 0, count: plain.count + kCCBlockSizeAES128)
+        var moved = 0
+        let status = CCCrypt(
+            CCOperation(kCCEncrypt),
+            CCAlgorithm(kCCAlgorithmAES),
+            CCOptions(kCCOptionPKCS7Padding),
+            key, key.count,
+            iv,
+            plain, plain.count,
+            &out, out.count,
+            &moved
+        )
+        guard status == kCCSuccess else {
+            throw ManjuError.registerFailed("tt-data 加密失败：\(status)")
+        }
+        var wire = Data([0x74, 0x63, 0x05, 0x10, 0x00, 0x00])
+        wire.append(contentsOf: random)
+        wire.append(contentsOf: out[0..<moved])
+        return wire
     }
 
     private func buildPlaybackBody(vid: String, deviceLevel: Int) throws -> Data {
@@ -1032,7 +1370,7 @@ actor ManjuAPI {
 
     private func requestPlaybackModel(vid: String, identity: Identity, body: Data, attempt: Int, tag: String) async throws -> (status: Int, data: Data, hasAuth: Bool) {
         let path = "/novel/player/multi_video_model/v1"
-        let signed = try sign(id: identity, pairs: commonPairs(identity), path: path, body: body)
+        let signed = try sign(id: identity, pairs: commonPairs(identity), path: path, body: body, field21: 312)
         var request = URLRequest(url: URL(string: base + path + "?" + signed.query)!)
         request.httpMethod = "POST"
         request.httpBody = body
@@ -1105,8 +1443,16 @@ actor ManjuAPI {
     private func parseStreamCandidates(json: Any, vid: String, seriesID: String, identity: Identity) -> ParsedStreamSummary? {
         guard let root = json as? [String: Any],
               let data = root["data"] as? [String: Any] else { return nil }
+        // 兼容各通道响应形态：旧 multi data[vid]、preload/player data["1004"][vid]、
+        // video_tab data["video_model_data"][vid]、单集 data["video_model"]。
         var entry = data[vid] as? [String: Any]
-        if entry == nil { entry = data.values.compactMap { $0 as? [String: Any] }.first }
+        if entry == nil { entry = (data["1004"] as? [String: Any])?[vid] as? [String: Any] }
+        if entry == nil { entry = (data["video_model_data"] as? [String: Any])?[vid] as? [String: Any] }
+        if entry == nil, data["video_model"] != nil { entry = data }
+        if entry == nil {
+            entry = data.values.compactMap { $0 as? [String: Any] }
+                .first { $0["video_model"] != nil || $0["video_list"] != nil }
+        }
         guard let payload = entry else { return nil }
 
         var model: Any? = payload["video_model"]
@@ -1495,7 +1841,7 @@ actor ManjuAPI {
         return result
     }
 
-    private func sign(id: Identity, pairs: [(String, String)], path: String, body: Data, nowMillis: Int64? = nil) throws -> (query: String, headers: [String: String]) {
+    private func sign(id: Identity, pairs: [(String, String)], path: String, body: Data, nowMillis: Int64? = nil, field21: Int = 377) throws -> (query: String, headers: [String: String]) {
         HGCurrentPlayer.appID = "8704"
         HGCurrentPlayer.licenseID = "646637794"
         HGCurrentPlayer.sdkVersion = "v04.10.01-ml-android"
@@ -1505,7 +1851,7 @@ actor ManjuAPI {
         let result = try HGCurrentPlayer.sign(pairs: filtered, nowMillis: ms,
                                               deviceID: id.deviceID,
                                               versionName: "7.2.7.32",
-                                              body: Array(body))
+                                              body: Array(body), field21: field21)
         AppLog.write("SIGN path=\(path) body=\(body.count)B query=\(result.query.count) chars headers=\(result.headers.keys.sorted().joined(separator: ","))")
         return result
     }

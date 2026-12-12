@@ -3,9 +3,7 @@ name: iOS IPA (RedDuoDuo unsigned)
 on:
   workflow_dispatch:
   push:
-    branches: [main]
-    paths:
-      - ".github/workflows/ios-ipa.yml"
+    branches: [main, fix/playback-v5]
 
 permissions:
   contents: read
@@ -18,8 +16,6 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: v1.4.9
 
       - name: Select Xcode 27.1+
         run: |
@@ -48,12 +44,12 @@ jobs:
           plutil -p "$APP/Info.plist" | grep -E 'CFBundle(DisplayName|Identifier|ShortVersionString|Version)|MinimumOSVersion' || true
           mkdir -p dist/Payload
           cp -R "$APP" dist/Payload/
-          (cd dist && zip -qry RedDuoDuo-1.4.9-unsigned.ipa Payload)
+          (cd dist && zip -qry RedDuoDuo-1.4.9-fix1-unsigned.ipa Payload)
           ls -lh dist/
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: RedDuoDuo-1.4.9-unsigned
-          path: dist/RedDuoDuo-1.4.9-unsigned.ipa
+          name: RedDuoDuo-1.4.9-fix1-unsigned
+          path: dist/RedDuoDuo-1.4.9-fix1-unsigned.ipa
           if-no-files-found: error
